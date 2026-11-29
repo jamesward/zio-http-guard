@@ -3,7 +3,6 @@ package com.jamesward.zio_http_guard.guard
 import nl.vroste.rezilience.Bulkhead
 import zio.*
 import zio.concurrent.ConcurrentMap
-import zio.direct.*
 import zio.http.*
 
 /**
@@ -39,20 +38,21 @@ final case class GuardStats(
     ref.update(m => m.updated(key, m.getOrElse(key, 0L) + 1))
 
   private def count(request: Request, client: ClientIp): UIO[Unit] =
-    defer:
-      val prior = byClient.putIfAbsent(client, 0L).run
-      tracked.update(_ + 1).when(prior.isEmpty).run
-      byClient.compute(client, (_, n) => Some(n.getOrElse(0L) + 1)).run
-      ZIO.foreachDiscard(statsKey(request)): key =>
-        clientsByKey.compute(key, (_, clients) => Some(clients.getOrElse(Set.empty) + client))
-      .run
+    for
+      prior <- byClient.putIfAbsent(client, 0L)
+      _     <- tracked.update(_ + 1).when(prior.isEmpty)
+      _     <- byClient.compute(client, (_, n) => Some(n.getOrElse(0L) + 1))
+      _     <- ZIO.foreachDiscard(statsKey(request)): key =>
+                 clientsByKey.compute(key, (_, clients) => Some(clients.getOrElse(Set.empty) + client))
+    yield ()
 
   def record(request: Request, client: ClientIp, verdict: Option[Verdict]): UIO[Unit] =
-    defer:
-      val size = tracked.get.run
-      count(request, client).when(size < maxTracked).run
-      bump(tiers, verdict.fold(Tier.Regular)(_.tier)).run
-      ZIO.foreachDiscard(verdict)(v => bump(reasons, v.reason)).run
+    for
+      size <- tracked.get
+      _    <- count(request, client).when(size < maxTracked)
+      _    <- bump(tiers, verdict.fold(Tier.Regular)(_.tier))
+      _    <- ZIO.foreachDiscard(verdict)(v => bump(reasons, v.reason))
+    yield ()
 
   val blocked: UIO[Unit] = blockedCount.update(_ + 1)
   def shed(pool: PoolName): UIO[Unit] = bump(shedCounts, pool)
@@ -64,42 +64,39 @@ final case class GuardStats(
     counts.toSeq.sortBy(-_._2).take(topN).map((key, n) => s"${render(key)}=$n").mkString(",")
 
   val report: UIO[Unit] =
-    defer:
-      tracked.set(0).run
-      val clients  = drain(byClient).run
-      val keys     = drain(clientsByKey).run
-      val tierN    = tiers.getAndSet(Map.empty).run
-      val reasonN  = reasons.getAndSet(Map.empty).run
-      val blockedN = blockedCount.getAndSet(0L).run
-      val shedN    = shedCounts.getAndSet(Map.empty).run
-      val pools    = ZIO.foreach(bulkheads.toList.sortBy(_._1))((name, b) => b.metrics.map(m => s"${name.value}=${m.inFlight}/${m.inQueue}")).run
-      val flagged  = flaggedCount.run
-      val networks = clients.groupMapReduce((ip, _) => Network.of(ip))(_._2)(_ + _)
-      val swarmed  = keys.map((key, cs) => key -> cs.size.toLong).filter(_._2 > 1)
-      ZIO.logInfo(
-        s"guard_stats requests=${clients.map(_._2).sum} distinct_clients=${clients.size} " +
-        s"top_clients=${top(clients)(_.value)} top_networks=${top(networks)(_.value)} top_keys=${top(swarmed)(identity)} " +
-        s"tiers=${Tier.values.map(t => s"$t=${tierN.getOrElse(t, 0L)}").mkString(",")} " +
-        s"reasons=${reasonN.toSeq.sortBy(_._1).map((r, n) => s"${r.value}=$n").mkString(",")} " +
-        s"blocked=$blockedN shed=${shedN.toSeq.sortBy(_._1).map((p, n) => s"${p.value}=$n").mkString(",")} " +
-        s"bulkheads=${pools.mkString(",")} flagged=$flagged"
-      ).run
+    for
+      _        <- tracked.set(0)
+      clients  <- drain(byClient)
+      keys     <- drain(clientsByKey)
+      tierN    <- tiers.getAndSet(Map.empty)
+      reasonN  <- reasons.getAndSet(Map.empty)
+      blockedN <- blockedCount.getAndSet(0L)
+      shedN    <- shedCounts.getAndSet(Map.empty)
+      pools    <- ZIO.foreach(bulkheads.toList.sortBy(_._1))((name, b) => b.metrics.map(m => s"${name.value}=${m.inFlight}/${m.inQueue}"))
+      flagged  <- flaggedCount
+      networks  = clients.groupMapReduce((ip, _) => Network.of(ip))(_._2)(_ + _)
+      swarmed   = keys.map((key, cs) => key -> cs.size.toLong).filter(_._2 > 1)
+      _        <- ZIO.logInfo(
+                    s"guard_stats requests=${clients.map(_._2).sum} distinct_clients=${clients.size} " +
+                    s"top_clients=${top(clients)(_.value)} top_networks=${top(networks)(_.value)} top_keys=${top(swarmed)(identity)} " +
+                    s"tiers=${Tier.values.map(t => s"$t=${tierN.getOrElse(t, 0L)}").mkString(",")} " +
+                    s"reasons=${reasonN.toSeq.sortBy(_._1).map((r, n) => s"${r.value}=$n").mkString(",")} " +
+                    s"blocked=$blockedN shed=${shedN.toSeq.sortBy(_._1).map((p, n) => s"${p.value}=$n").mkString(",")} " +
+                    s"bulkheads=${pools.mkString(",")} flagged=$flagged"
+                  )
+    yield ()
 
 object GuardStats:
   private val topN = 10
   val maxTracked: Int = 100_000
 
   def make(statsKey: Request => Option[String], bulkheads: Map[PoolName, Bulkhead], flaggedCount: UIO[Int]): UIO[GuardStats] =
-    defer:
-      GuardStats(
-        statsKey,
-        ConcurrentMap.empty[ClientIp, Long].run,
-        ConcurrentMap.empty[String, Set[ClientIp]].run,
-        Ref.make(0).run,
-        Ref.make(Map.empty[Tier, Long]).run,
-        Ref.make(Map.empty[Reason, Long]).run,
-        Ref.make(0L).run,
-        Ref.make(Map.empty[PoolName, Long]).run,
-        bulkheads,
-        flaggedCount,
-      )
+    for
+      byClient     <- ConcurrentMap.empty[ClientIp, Long]
+      clientsByKey <- ConcurrentMap.empty[String, Set[ClientIp]]
+      tracked      <- Ref.make(0)
+      tiers        <- Ref.make(Map.empty[Tier, Long])
+      reasons      <- Ref.make(Map.empty[Reason, Long])
+      blockedCount <- Ref.make(0L)
+      shedCounts   <- Ref.make(Map.empty[PoolName, Long])
+    yield GuardStats(statsKey, byClient, clientsByKey, tracked, tiers, reasons, blockedCount, shedCounts, bulkheads, flaggedCount)

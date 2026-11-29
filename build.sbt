@@ -17,7 +17,6 @@ val zioVersion = "2.1.27"
 libraryDependencies ++= Seq(
   "dev.zio" %% "zio"                 % zioVersion,
   "dev.zio" %% "zio-concurrent"      % zioVersion,
-  "dev.zio" %% "zio-direct"          % "1.0.0-RC7",
   "dev.zio" %% "zio-http"            % "3.12.0",
   // Same version zio-mavencentral is built against: rezilience minor
   // releases aren't binary compatible.

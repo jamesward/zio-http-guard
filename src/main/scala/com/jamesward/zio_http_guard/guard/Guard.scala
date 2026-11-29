@@ -3,7 +3,6 @@ package com.jamesward.zio_http_guard.guard
 import nl.vroste.rezilience.Bulkhead
 import zio.*
 import zio.concurrent.ConcurrentMap
-import zio.direct.*
 import zio.http.*
 
 import java.time.Instant
@@ -39,22 +38,20 @@ final case class Guard(
     flagged.get(client).map(_.filter(isRecent(_, now, config.flagFor)).map(_ => Verdict(Tier.Confirmed, Reason.Flagged)))
 
   private def flag(client: ClientIp, now: Instant): UIO[Unit] =
-    defer:
-      val size = flaggedSize.get.run
-      if size < config.maxFlagged then
-        val prior = flagged.put(client, now).run
-        flaggedSize.update(_ + 1).when(prior.isEmpty).run
+    flaggedSize.get.flatMap: size =>
+      flagged.put(client, now).flatMap(prior => flaggedSize.update(_ + 1).when(prior.isEmpty)).when(size < config.maxFlagged).unit
 
   /** The request's verdict, recording it in the detectors' state, the flags and the stats. */
   def judge(request: Request, client: ClientIp): UIO[Option[Verdict]] =
-    defer:
-      val now      = Clock.instant.run
-      val verdicts = ZIO.foreach(enabled)(_.check(request, client)).run.flatten
-      val previous = flaggedVerdict(client, now).run
-      val verdict  = (verdicts ++ previous).maxByOption(_.tier)
-      flag(client, now).when(verdicts.exists(v => v.tier == Tier.Confirmed && v.flag)).run
-      stats.record(request, client, verdict).run
-      verdict
+    for
+      now      <- Clock.instant
+      checked  <- ZIO.foreach(enabled)(_.check(request, client))
+      verdicts  = checked.flatten
+      previous <- flaggedVerdict(client, now)
+      verdict   = (verdicts ++ previous).maxByOption(_.tier)
+      _        <- flag(client, now).when(verdicts.exists(v => v.tier == Tier.Confirmed && v.flag))
+      _        <- stats.record(request, client, verdict)
+    yield verdict
 
   private def blockResponse(request: Request, verdict: Option[Verdict]): UIO[Response] =
     val reason = verdict.map(v => s" reason=${v.reason.value}")
@@ -130,21 +127,19 @@ object Guard:
   ): ZIO[Scope, Config.Error, Guard] =
     val used    = config.actions.values.collect { case Action.Bulkhead(pool) => pool }.toSet
     val missing = used -- config.bulkheads.keySet
-    defer:
-      if missing.nonEmpty then
-        ZIO.fail(Config.Error.InvalidData(Chunk.empty, s"actions use undefined bulkheads: ${missing.map(_.value).mkString(",")}")).run
-      val bulkheads = ZIO.foreach(config.bulkheads)((name, pool) => Bulkhead.make(pool.inFlight, pool.queued).map(name -> _)).run
-      val flagged   = ConcurrentMap.empty[ClientIp, Instant].run
-      val size      = Ref.make(0).run
+    for
+      _         <- ZIO.fail(Config.Error.InvalidData(Chunk.empty, s"actions use undefined bulkheads: ${missing.map(_.value).mkString(",")}")).when(missing.nonEmpty)
+      bulkheads <- ZIO.foreach(config.bulkheads)((name, pool) => Bulkhead.make(pool.inFlight, pool.queued).map(name -> _))
+      flagged   <- ConcurrentMap.empty[ClientIp, Instant]
+      size      <- Ref.make(0)
       // The sweeper recounts too, so `size` (which caps the map) stays exact.
-      val sweep =
-        Clock.instant.flatMap(now => flagged.removeIf((_, at) => !isRecent(at, now, config.flagFor))) *>
-          flagged.toChunk.flatMap(entries => size.set(entries.size))
-      sweep.repeat(Schedule.spaced(1.minute)).forkScoped.run
-      val stats = GuardStats.make(statsKey, bulkheads, size.get).run
-      stats.report.repeat(Schedule.spaced(config.statsInterval)).delay(config.statsInterval).forkScoped.run
-      ZIO.logInfo(
-        s"guard_started mode=${config.mode} detectors=${detectors.map(_.name.value).mkString(",")} " +
-        s"disabled=${config.disabledDetectors.map(_.value).mkString(",")}"
-      ).run
-      Guard(config, detectors, bulkheads, actionFor, flagged, size, stats)
+      sweep      = Clock.instant.flatMap(now => flagged.removeIf((_, at) => !isRecent(at, now, config.flagFor))) *>
+                     flagged.toChunk.flatMap(entries => size.set(entries.size))
+      _         <- sweep.repeat(Schedule.spaced(1.minute)).forkScoped
+      stats     <- GuardStats.make(statsKey, bulkheads, size.get)
+      _         <- stats.report.repeat(Schedule.spaced(config.statsInterval)).delay(config.statsInterval).forkScoped
+      _         <- ZIO.logInfo(
+                     s"guard_started mode=${config.mode} detectors=${detectors.map(_.name.value).mkString(",")} " +
+                     s"disabled=${config.disabledDetectors.map(_.value).mkString(",")}"
+                   )
+    yield Guard(config, detectors, bulkheads, actionFor, flagged, size, stats)

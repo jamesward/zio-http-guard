@@ -2,7 +2,6 @@ package com.jamesward.zio_http_guard.guard
 
 import zio.*
 import zio.concurrent.ConcurrentMap
-import zio.direct.*
 import zio.http.*
 
 import java.time.Instant
@@ -35,14 +34,14 @@ object Swarm:
 
   /** @param key what counts as "the same thing" (e.g. the path), or `None` to skip a request. */
   def make(settings: Settings, key: Request => Option[String]): ZIO[Scope, Nothing, Detector] =
-    defer:
-      val hits = ConcurrentMap.empty[String, Chunk[(Instant, ClientIp)]].run
-      val sweep = Clock.instant.flatMap(now => hits.removeIf((_, h) => h.forall((at, _) => !isRecent(at, now, settings.window))))
-      sweep.repeat(Schedule.spaced(settings.window.max(1.second) * 6)).forkScoped.run
-      Detector(name, (request, client) =>
-        ZIO.foreach(key(request))(distinctClients(hits, settings.window, _, client))
-          .map(_.filter(_ >= settings.distinctClients).map(_ => Verdict(Tier.Confirmed, reason)))
-      )
+    for
+      hits <- ConcurrentMap.empty[String, Chunk[(Instant, ClientIp)]]
+      sweep = Clock.instant.flatMap(now => hits.removeIf((_, h) => h.forall((at, _) => !isRecent(at, now, settings.window))))
+      _    <- sweep.repeat(Schedule.spaced(settings.window.max(1.second) * 6)).forkScoped
+    yield Detector(name, (request, client) =>
+      ZIO.foreach(key(request))(distinctClients(hits, settings.window, _, client))
+        .map(_.filter(_ >= settings.distinctClients).map(_ => Verdict(Tier.Confirmed, reason)))
+    )
 
 /**
  * Who a client is for rate limiting: a declared crawler by its User-Agent
@@ -119,18 +118,18 @@ object NewKeyPerClient:
       Headers(Header.RetryAfter.ByDuration(settings.window.dividedBy(2))),
       Body.fromString("Too many new resources requested; try again later."),
     )
-    defer:
-      val recent = ConcurrentMap.empty[ClientKey, Ref[Chunk[Instant]]].run
-      sweep(recent, settings.window).repeat(Schedule.spaced(1.minute)).forkScoped.run
-      Detector(name, (request, client) =>
-        ZIO.foreach(key(request)): k =>
-          isCostly(k).flatMap:
-            case false => ZIO.none
-            case true  =>
-              tryNew(recent, settings, clientKey(request, client)).map: allowed =>
-                Option.unless(allowed)(Verdict(Tier.Confirmed, reason, Some(limited), flag = false))
-        .map(_.flatten)
-      )
+    for
+      recent <- ConcurrentMap.empty[ClientKey, Ref[Chunk[Instant]]]
+      _      <- sweep(recent, settings.window).repeat(Schedule.spaced(1.minute)).forkScoped
+    yield Detector(name, (request, client) =>
+      ZIO.foreach(key(request)): k =>
+        isCostly(k).flatMap:
+          case false => ZIO.none
+          case true  =>
+            tryNew(recent, settings, clientKey(request, client)).map: allowed =>
+              Option.unless(allowed)(Verdict(Tier.Confirmed, reason, Some(limited), flag = false))
+      .map(_.flatten)
+    )
 
   private type Recent = ConcurrentMap[ClientKey, Ref[Chunk[Instant]]]
 
@@ -142,14 +141,15 @@ object NewKeyPerClient:
 
   /** True if the client is under the limit, recording this request. */
   private def tryNew(recent: Recent, settings: Settings, client: ClientKey): UIO[Boolean] =
-    defer:
-      val now   = Clock.instant.run
-      val fresh = Ref.make(Chunk.empty[Instant]).run
-      val ref   = recent.putIfAbsent(client, fresh).run.getOrElse(fresh)
-      ref.modify: times =>
-        val live = times.filter(isRecent(_, now, settings.window))
-        if live.size < settings.perClient then (true, live :+ now) else (false, live)
-      .run
+    for
+      now     <- Clock.instant
+      fresh   <- Ref.make(Chunk.empty[Instant])
+      prior   <- recent.putIfAbsent(client, fresh)
+      ref      = prior.getOrElse(fresh)
+      allowed <- ref.modify: times =>
+                   val live = times.filter(isRecent(_, now, settings.window))
+                   if live.size < settings.perClient then (true, live :+ now) else (false, live)
+    yield allowed
 
 /**
  * A Chrome-family User-Agent whose client hints contradict it. Real Chrome

@@ -1,7 +1,6 @@
 package com.jamesward.zio_http_guard.guard
 
 import zio.*
-import zio.direct.*
 import zio.http.*
 import zio.test.*
 
@@ -82,13 +81,13 @@ object ProbeSpec extends ZIOSpecDefault:
       assertTrue(legitimate.filter(Probe.suspectPath).isEmpty)
     ,
     test("a probe verdict carries a 404 unless told to use the block response"):
-      defer:
-        val default  = Probe.path(Probe.suspectPath).check(Request.get("/.env"), client).run
-        val fallback = Probe.path(Probe.suspectPath, response = None).check(Request.get("/.env"), client).run
-        val clean    = Probe.path(Probe.suspectPath).check(Request.get("/dev.zio/zio_3/2.1.26/index.html"), client).run
-        assertTrue(
-          default.flatMap(_.response).map(_.status) == Some(Status.NotFound),
-          fallback.exists(_.response.isEmpty),
-          clean.isEmpty,
-        )
+      for
+        default  <- Probe.path(Probe.suspectPath).check(Request.get("/.env"), client)
+        fallback <- Probe.path(Probe.suspectPath, response = None).check(Request.get("/.env"), client)
+        clean    <- Probe.path(Probe.suspectPath).check(Request.get("/dev.zio/zio_3/2.1.26/index.html"), client)
+      yield assertTrue(
+        default.flatMap(_.response).map(_.status) == Some(Status.NotFound),
+        fallback.exists(_.response.isEmpty),
+        clean.isEmpty,
+      )
   )
