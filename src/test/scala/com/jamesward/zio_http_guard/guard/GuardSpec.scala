@@ -31,6 +31,10 @@ object GuardSpec extends ZIOSpecDefault:
     headers.foldLeft(Request.get(URL(Path.decode(path))).addHeader("X-Forwarded-For", s"10.0.0.1, $ip")):
       case (request, (name, value)) => request.addHeader(name, value)
 
+  private def serverGet(client: Client, url: String, ip: String): Task[(Int, String)] =
+    client.addHeader("X-Forwarded-For", s"10.0.0.1, $ip").batched(Request.get(URL.decode(url).toOption.get))
+      .flatMap(response => response.body.asString.map(response.status.code -> _))
+
   private val ok = Routes(Method.GET / trailing -> Handler.fromFunction[(Path, Request)](_ => Response.text("real")))
 
   private val chrome156 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
@@ -171,6 +175,26 @@ object GuardSpec extends ZIOSpecDefault:
             watched == "real",
             verdict.map(_.tier) == Some(Tier.Confirmed),
           )
+      ,
+      test("on a running server, a probe of a path no route serves is judged, and the routes still serve"):
+        ZIO.scoped:
+          for
+            guard   <- Guard.make(GuardConfig(), Chunk(Probe.path(Probe.suspectPath)))
+            routes   = Routes(Method.GET / "page" -> Handler.text("real")) @@ guard.middleware
+            port    <- Server.install(routes)
+            client  <- ZIO.service[Client]
+            base     = s"http://localhost:$port"
+            served  <- serverGet(client, s"$base/page", "4.4.4.4")
+            missing <- serverGet(client, s"$base/nothing-here", "4.4.4.4")
+            probe   <- serverGet(client, s"$base/.env", "5.5.5.5")
+            after   <- serverGet(client, s"$base/page", "5.5.5.5")
+          yield assertTrue(
+            served == (200, "real"),
+            missing._1 == 404,
+            probe._1 == 404,
+            after._2 != "real",
+          )
+        .provide(Server.defaultWith(_.onAnyOpenPort), Client.default)
       ,
       test("a verdict's own response wins over the block response; disabled detectors don't run"):
         ZIO.scoped:

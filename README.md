@@ -22,7 +22,10 @@ val guardLayer: ZLayer[Any, Config.Error, Guard] =
       guard  <- Guard.make(config, Chunk(swarm, Probe.path(), Probe.referer(), ClientHints.detector))
     yield guard
 
-// Apply outside the request logger so its lines carry client_ip / guard_tier / guard_reason.
+// Apply it last, outermost on all of the app's routes, and outside the request logger so its
+// lines carry client_ip / guard_tier / guard_reason. It adds a 404 route for every path the routes
+// don't serve, so those requests (a probe of `/.env`) are judged too: a running server never runs
+// a middleware's own unmatched-path handler. Routes added after the guard aren't guarded.
 routes @@ Middleware.requestLogging(loggedRequestHeaders = ClientId.identifyingHeaders) @@ guard.middleware
 
 // Or take the guard from the environment and provide `guardLayer` with your other layers:

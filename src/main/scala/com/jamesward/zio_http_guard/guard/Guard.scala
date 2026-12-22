@@ -93,11 +93,21 @@ final case class Guard(
   val middleware: Middleware[Any] =
     new Middleware[Any]:
       def apply[Env1, Err](routes: Routes[Env1, Err]): Routes[Env1, Err] =
-        routes.transform[Env1]: handler =>
+        Guard.withUnmatched(routes).transform[Env1]: handler =>
           Handler.scoped[Env1]:
             Handler.fromFunctionZIO[Request](request => Guard.this(request, handler(request)))
 
 object Guard:
+
+  /**
+   * `routes` plus a 404 for every path they don't serve, so the guard judges those requests too. A
+   * running server never runs a middleware's unmatched-path handler: zio-http's `NettyDriver.addApp`
+   * serves `oldApp ++ newApp`, which keeps the server's own (empty) routes' handler. Without this, a
+   * probe of a path no route serves (`/.env`) got the server's plain 404, unjudged and unflagged.
+   * (`Routes.runZIO` does run the middleware's, which is why only a test against a server shows it.)
+   */
+  private[guard] def withUnmatched[Env, Err](routes: Routes[Env, Err]): Routes[Env, Err] =
+    routes ++ Routes(RoutePattern.any -> Handler.notFound)
 
   /**
    * Like [[Guard.middleware]], but takes the guard from the environment, so
@@ -107,7 +117,7 @@ object Guard:
   val fromEnvironment: Middleware[Guard] =
     new Middleware[Guard]:
       def apply[Env1 <: Guard, Err](routes: Routes[Env1, Err]): Routes[Env1, Err] =
-        routes.transform[Env1]: handler =>
+        Guard.withUnmatched(routes).transform[Env1]: handler =>
           Handler.scoped[Env1]:
             Handler.fromFunctionZIO[Request](request => ZIO.serviceWithZIO[Guard](_(request, handler(request))))
 
