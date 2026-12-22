@@ -105,9 +105,13 @@ object Guard:
    * serves `oldApp ++ newApp`, which keeps the server's own (empty) routes' handler. Without this, a
    * probe of a path no route serves (`/.env`) got the server's plain 404, unjudged and unflagged.
    * (`Routes.runZIO` does run the middleware's, which is why only a test against a server shows it.)
+   * The app's own routes come after it, so its catch-all routes (`RoutePattern.any`,
+   * `Method.ANY / trailing`) still serve their paths.
    */
   private[guard] def withUnmatched[Env, Err](routes: Routes[Env, Err]): Routes[Env, Err] =
-    routes ++ Routes(RoutePattern.any -> Handler.notFound)
+    // first, so that an app's own catch-all (a relay, a 404 page) wins: of two routes for the same
+    // pattern, `++` keeps the later one (0.4.1 put this last and replaced them)
+    Routes(RoutePattern.any -> Handler.notFound) ++ routes
 
   /**
    * Like [[Guard.middleware]], but takes the guard from the environment, so

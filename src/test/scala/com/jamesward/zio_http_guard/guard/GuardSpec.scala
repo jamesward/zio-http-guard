@@ -196,6 +196,29 @@ object GuardSpec extends ZIOSpecDefault:
           )
         .provide(Server.defaultWith(_.onAnyOpenPort), Client.default)
       ,
+      test("an app's own catch-all routes still serve, guarded, on a running server"):
+        ZIO.scoped:
+          for
+            guard  <- Guard.make(GuardConfig(), Chunk(Probe.path(Probe.suspectPath)))
+            any     = Routes(RoutePattern.any -> Handler.text("relay")) @@ guard.middleware
+            tail    = Routes(Method.GET / "page" -> Handler.text("real"), Method.ANY / trailing -> Handler.text("custom 404")) @@ guard.middleware
+            port1  <- Server.install(any)
+            client <- ZIO.service[Client]
+            relayed <- serverGet(client, s"http://localhost:$port1/some/path", "6.6.6.6")
+            probe   <- serverGet(client, s"http://localhost:$port1/.env", "7.7.7.7")
+            after   <- serverGet(client, s"http://localhost:$port1/some/path", "7.7.7.7")
+            port2  <- Server.install(tail)
+            page    <- serverGet(client, s"http://localhost:$port2/page", "6.6.6.6")
+            custom  <- serverGet(client, s"http://localhost:$port2/missing", "6.6.6.6")
+          yield assertTrue(
+            relayed == (200, "relay"),
+            probe._1 == 404,
+            after._2 != "relay",
+            page == (200, "real"),
+            custom == (200, "custom 404"),
+          )
+        .provide(Server.defaultWith(_.onAnyOpenPort), Client.default)
+      ,
       test("a verdict's own response wins over the block response; disabled detectors don't run"):
         ZIO.scoped:
           for
