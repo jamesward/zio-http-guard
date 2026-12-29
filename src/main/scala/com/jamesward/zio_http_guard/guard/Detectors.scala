@@ -24,25 +24,29 @@ object Swarm:
     (Config.duration(s"${prefix}_SWARM_WINDOW").withDefault(defaults.window) ++
       Config.int(s"${prefix}_SWARM_CLIENTS").withDefault(defaults.distinctClients)).map(Settings(_, _))
 
-  private type Hits = ConcurrentMap[String, Chunk[(Instant, ClientIp)]]
+  private type Hits = ConcurrentMap[String, Chunk[(ClientIp, Instant)]]
 
-  /** Per key, only the newest hits are kept: a client-chosen key can be requested without bound inside the window. */
-  private[guard] val maxHitsPerKey: Int = 1_000
-
-  /** Records the request and returns how many distinct clients requested `k` within the window. */
-  private def distinctClients(hits: Hits, window: Duration, k: String, client: ClientIp): UIO[Int] =
+  /**
+   * Records the request and returns how many distinct clients requested `k`
+   * within the window, counting at most `limit`. Per key it keeps each client's
+   * newest hit, and only the `limit` most recent clients: the key is
+   * client-chosen, and a client repeating a request can't push the others out.
+   */
+  private def distinctClients(hits: Hits, window: Duration, limit: Int, k: String, client: ClientIp): UIO[Int] =
     Clock.instant.flatMap: now =>
-      hits.compute(k, (_, existing) => Some((existing.getOrElse(Chunk.empty).filter((at, _) => isRecent(at, now, window)) :+ (now -> client)).takeRight(maxHitsPerKey)))
-        .map(_.fold(0)(_.map(_._2).distinct.size))
+      hits.compute(k, (_, existing) =>
+        val others = existing.getOrElse(Chunk.empty).filter((c, at) => c != client && isRecent(at, now, window))
+        Some((others :+ (client -> now)).takeRight(limit))
+      ).map(_.fold(0)(_.size))
 
   /** @param key what counts as "the same thing" (e.g. the path), or `None` to skip a request. */
   def make(settings: Settings, key: Request => Option[String]): ZIO[Scope, Nothing, Detector] =
     for
-      hits <- ConcurrentMap.empty[String, Chunk[(Instant, ClientIp)]]
-      sweep = Clock.instant.flatMap(now => hits.removeIf((_, h) => h.forall((at, _) => !isRecent(at, now, settings.window))))
+      hits <- ConcurrentMap.empty[String, Chunk[(ClientIp, Instant)]]
+      sweep = Clock.instant.flatMap(now => hits.removeIf((_, h) => h.forall((_, at) => !isRecent(at, now, settings.window))))
       _    <- sweep.repeat(Schedule.spaced(settings.window.max(1.second) * 6)).forkScoped
     yield Detector(name, (request, client) =>
-      ZIO.foreach(key(request))(distinctClients(hits, settings.window, _, client))
+      ZIO.foreach(key(request))(distinctClients(hits, settings.window, settings.distinctClients, _, client))
         .map(_.filter(_ >= settings.distinctClients).map(_ => Verdict(Tier.Confirmed, reason)))
     )
 

@@ -279,12 +279,13 @@ object GuardSpec extends ZIOSpecDefault:
           keys  <- stats.clientsByKey.toChunk
         yield assertTrue(keys.size == GuardStats.maxTrackedKeys)
       ,
-      test("swarm keeps a bounded number of hits per key"):
+      test("swarm still detects clients when one of them floods the key"):
         for
           swarm <- Swarm.make(Swarm.Settings(1.hour, 3), r => Some(r.path.encode))
-          _     <- ZIO.foreachDiscard(1 to Swarm.maxHitsPerKey + 500)(_ => swarm.check(get("/x", "1.1.1.1"), ClientIp("1.1.1.1")))
+          first <- swarm.check(get("/x", "1.1.1.1"), ClientIp("1.1.1.1"))
           other <- swarm.check(get("/x", "2.2.2.2"), ClientIp("2.2.2.2"))
+          _     <- ZIO.foreachDiscard(1 to 2_000)(_ => swarm.check(get("/x", "1.1.1.1"), ClientIp("1.1.1.1")))
           third <- swarm.check(get("/x", "3.3.3.3"), ClientIp("3.3.3.3"))
-        yield assertTrue(other.isEmpty, third.isDefined)
+        yield assertTrue(first.isEmpty, other.isEmpty, third.isDefined)
     ),
   ) @@ TestAspect.timeout(30.seconds)
