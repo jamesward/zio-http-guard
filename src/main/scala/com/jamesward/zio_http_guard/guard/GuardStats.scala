@@ -17,14 +17,15 @@ import zio.http.*
  *   - per-bulkhead `in_flight/queued`, and `flagged` clients.
  *
  * Counters cover one interval and are reset after each report. At most
- * [[GuardStats.maxTracked]] distinct clients are counted per interval, so a
- * flood can't grow them without bound.
+ * [[GuardStats.maxTracked]] distinct clients and [[GuardStats.maxTrackedKeys]]
+ * distinct keys are counted per interval, so a flood can't grow them without bound.
  */
 final case class GuardStats(
   statsKey: Request => Option[String],
   byClient: ConcurrentMap[ClientIp, Long],
   clientsByKey: ConcurrentMap[String, Set[ClientIp]],
   tracked: Ref[Int],
+  trackedKeys: Ref[Int],
   tiers: Ref[Map[Tier, Long]],
   reasons: Ref[Map[Reason, Long]],
   blockedCount: Ref[Long],
@@ -43,8 +44,16 @@ final case class GuardStats(
       _     <- tracked.update(_ + 1).when(prior.isEmpty)
       _     <- byClient.compute(client, (_, n) => Some(n.getOrElse(0L) + 1))
       _     <- ZIO.foreachDiscard(statsKey(request)): key =>
-                 clientsByKey.compute(key, (_, clients) => Some(clients.getOrElse(Set.empty) + client))
+                 trackKey(key, client)
     yield ()
+
+  /** Counts at most [[GuardStats.maxTrackedKeys]] distinct keys per interval: the key is client-chosen (the path). */
+  private def trackKey(key: String, client: ClientIp): UIO[Unit] =
+    clientsByKey.get(key).flatMap:
+      case Some(_) => clientsByKey.compute(key, (_, clients) => Some(clients.getOrElse(Set.empty) + client)).unit
+      case None =>
+        trackedKeys.modify(n => if n < maxTrackedKeys then (true, n + 1) else (false, n)).flatMap: admitted =>
+          clientsByKey.compute(key, (_, clients) => Some(clients.getOrElse(Set.empty) + client)).when(admitted).unit
 
   def record(request: Request, client: ClientIp, verdict: Option[Verdict]): UIO[Unit] =
     for
@@ -66,6 +75,7 @@ final case class GuardStats(
   val report: UIO[Unit] =
     for
       _        <- tracked.set(0)
+      _        <- trackedKeys.set(0)
       clients  <- drain(byClient)
       keys     <- drain(clientsByKey)
       tierN    <- tiers.getAndSet(Map.empty)
@@ -89,14 +99,16 @@ final case class GuardStats(
 object GuardStats:
   private val topN = 10
   val maxTracked: Int = 100_000
+  val maxTrackedKeys: Int = 10_000
 
   def make(statsKey: Request => Option[String], bulkheads: Map[PoolName, Bulkhead], flaggedCount: UIO[Int]): UIO[GuardStats] =
     for
       byClient     <- ConcurrentMap.empty[ClientIp, Long]
       clientsByKey <- ConcurrentMap.empty[String, Set[ClientIp]]
       tracked      <- Ref.make(0)
+      trackedKeys  <- Ref.make(0)
       tiers        <- Ref.make(Map.empty[Tier, Long])
       reasons      <- Ref.make(Map.empty[Reason, Long])
       blockedCount <- Ref.make(0L)
       shedCounts   <- Ref.make(Map.empty[PoolName, Long])
-    yield GuardStats(statsKey, byClient, clientsByKey, tracked, tiers, reasons, blockedCount, shedCounts, bulkheads, flaggedCount)
+    yield GuardStats(statsKey, byClient, clientsByKey, tracked, trackedKeys, tiers, reasons, blockedCount, shedCounts, bulkheads, flaggedCount)
