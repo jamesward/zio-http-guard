@@ -26,10 +26,13 @@ object Swarm:
 
   private type Hits = ConcurrentMap[String, Chunk[(Instant, ClientIp)]]
 
+  /** Per key, only the newest hits are kept: a client-chosen key can be requested without bound inside the window. */
+  private[guard] val maxHitsPerKey: Int = 1_000
+
   /** Records the request and returns how many distinct clients requested `k` within the window. */
   private def distinctClients(hits: Hits, window: Duration, k: String, client: ClientIp): UIO[Int] =
     Clock.instant.flatMap: now =>
-      hits.compute(k, (_, existing) => Some(existing.getOrElse(Chunk.empty).filter((at, _) => isRecent(at, now, window)) :+ (now -> client)))
+      hits.compute(k, (_, existing) => Some((existing.getOrElse(Chunk.empty).filter((at, _) => isRecent(at, now, window)) :+ (now -> client)).takeRight(maxHitsPerKey)))
         .map(_.fold(0)(_.map(_._2).distinct.size))
 
   /** @param key what counts as "the same thing" (e.g. the path), or `None` to skip a request. */
